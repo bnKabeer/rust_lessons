@@ -20,7 +20,6 @@ use argon2::password_hash::rand_core::OsRng;
 
 use jsonwebtoken::{encode, decode, Header, EncodingKey, DecodingKey, Validation};
 use validator::Validate;
-use tracing::info;
 use thiserror::Error;
 
 /* =========================
@@ -93,6 +92,9 @@ pub enum VaultError {
     #[error("Invalid input")]
     InvalidInput,
 
+    #[error("Username is reserved")]
+    ReservedUsername,
+
     #[error("Internal server error")]
     InternalError,
 }
@@ -104,9 +106,23 @@ impl ResponseError for VaultError {
             VaultError::UserExists => StatusCode::CONFLICT,
             VaultError::InvalidAuth => StatusCode::UNAUTHORIZED,
             VaultError::InvalidInput => StatusCode::BAD_REQUEST,
+            VaultError::ReservedUsername => StatusCode::BAD_REQUEST,
             VaultError::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
+}
+
+/* =========================
+   HELPER FUNCTIONS
+========================= */
+
+pub fn is_system_reserved_name(username: &str) -> bool {
+    if username.trim().is_empty() {
+        return false;
+    }
+    let reserved = ["admin", "root", "administrator", "system", "vault"];
+    let lower = username.to_lowercase();
+    reserved.iter().any(|&r| r == lower)
 }
 
 /* =========================
@@ -172,6 +188,10 @@ async fn create_profile(
 ) -> Result<HttpResponse, VaultError> {
     user.validate().map_err(|_| VaultError::InvalidInput)?;
 
+    if is_system_reserved_name(&user.username) {
+        return Err(VaultError::ReservedUsername);
+    }
+
     let salt = SaltString::generate(&mut OsRng);
     let hashed = Argon2::default()
         .hash_password(user.password.as_bytes(), &salt)
@@ -184,7 +204,7 @@ async fn create_profile(
         .execute(pool.get_ref())
         .await
         .map_err(|e| {
-            if e.to_string().contains("UNIQUE") || e.to_string().contains("unique") {
+            if e.to_string().contains("UNIQUE") {
                 VaultError::UserExists
             } else {
                 VaultError::DbError(e)
@@ -248,8 +268,6 @@ async fn login(
     HttpResponse::Ok().json(serde_json::json!({ "token": token }))
 }
 
-// ... (get_users, add_secret, get_my_secrets remain mostly same - only small improvements)
-
 #[get("/users")]
 async fn get_users(
     _user: AuthenticatedUser,
@@ -259,17 +277,16 @@ async fn get_users(
     let limit = query.limit.unwrap_or(10);
     let offset = query.offset.unwrap_or(0);
 
-    match sqlx::query_as::<_, User>(
+    let users = sqlx::query_as::<_, User>(
         "SELECT id, username FROM users LIMIT ? OFFSET ?"
     )
     .bind(limit)
     .bind(offset)
     .fetch_all(pool.get_ref())
     .await
-    {
-        Ok(users) => HttpResponse::Ok().json(users),
-        Err(_) => HttpResponse::InternalServerError().json(serde_json::json!({"error": "Failed to fetch users"})),
-    }
+    .unwrap_or_default();
+
+    HttpResponse::Ok().json(users)
 }
 
 #[post("/secrets")]
@@ -322,8 +339,8 @@ async fn get_my_secrets(
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
-    tracing_subscriber::fmt().init();
     dotenv().ok();
+    tracing_subscriber::fmt().init();
 
     let db_url = env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite://vault.db".to_string());
     let port: u16 = env::var("SERVER_PORT")
@@ -331,18 +348,15 @@ async fn main() -> std::io::Result<()> {
         .parse()
         .unwrap();
 
-    // Ensure database file exists
     if let Some(path) = db_url.strip_prefix("sqlite://") {
         if !Path::new(path).exists() {
             std::fs::File::create(path).ok();
         }
     }
 
-    let pool = SqlitePool::connect(&db_url)
-        .await
-        .expect("Failed to connect to database");
+    let pool = SqlitePool::connect(&db_url).await.expect("Failed to connect to database");
 
-    // === Create Tables ===
+    // Create tables
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -385,4 +399,74 @@ async fn main() -> std::io::Result<()> {
     .bind(("127.0.0.1", port))?
     .run()
     .await
+}
+
+/* =========================
+   UNIT TESTS
+========================= */
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_is_system_reserved_name() {
+        let reserved = vec!["admin", "ADMIN", "Root", "administrator", "SYSTEM", "vault"];
+        for name in reserved {
+            assert!(is_system_reserved_name(name), "'{}' should be reserved", name);
+        }
+
+        let allowed = vec!["sadik_kabir", "bendo_shop", "john123", "adm", "rooter"];
+        for name in allowed {
+            assert!(!is_system_reserved_name(name), "'{}' should be allowed", name);
+        }
+    }
+}
+
+/* =========================
+   INTEGRATION TESTS
+========================= */
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+    use actix_web::{test, web, App};
+
+    #[actix_web::test]
+    async fn test_get_status_ok() {
+        // Setup in-memory SQLite database
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+       
+        // Create required table
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL
+            )"
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Initialize test app
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(pool.clone()))
+                .service(get_status)
+        ).await;
+
+        // Make test request
+        let req = test::TestRequest::get().uri("/status").to_request();
+       
+        // Call service
+        let resp = test::call_service(&app, req).await;
+        
+        // Assertions
+        assert!(resp.status().is_success());
+       
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["users_count"], 0);
+    }
 }
